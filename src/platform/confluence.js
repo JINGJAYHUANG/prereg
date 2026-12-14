@@ -67,10 +67,15 @@ export async function fetchPage(pageId) {
 }
 
 async function spaceIdForKey(spaceKey) {
-  const res = await api.asUser().requestConfluence(route`/wiki/api/v2/spaces?keys=${spaceKey}`);
-  if (!res.ok) return null;
-  const body = await res.json();
-  return body.results?.[0]?.id ? String(body.results[0].id) : null;
+  try {
+    const res = await api.asUser().requestConfluence(route`/wiki/api/v2/spaces?keys=${spaceKey}`);
+    if (!res.ok) return null;
+    const body = await res.json();
+    return body.results?.[0]?.id ? String(body.results[0].id) : null;
+  } catch (error) {
+    console.log(`spaceIdForKey ${spaceKey} failed: ${error?.message ?? error}`);
+    return null;
+  }
 }
 
 const esc = (s) => String(s ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
@@ -96,16 +101,21 @@ export async function createPage({ spaceKey, title, blocks }) {
   if (!key) return { ok: false, error: 'No Confluence space is set for this product.' };
   const spaceId = await spaceIdForKey(key);
   if (!spaceId) return { ok: false, error: `Cannot find the Confluence space ${key}, or you cannot view it.` };
-  const res = await api.asUser().requestConfluence(route`/wiki/api/v2/pages`, {
-    method: 'POST',
-    headers: { Accept: 'application/json', 'Content-Type': 'application/json' },
-    body: JSON.stringify({ spaceId, status: 'current', title: String(title).slice(0, 250), body: { representation: 'storage', value: toStorage(blocks) } }),
-  });
-  if (!res.ok) {
-    const text = (await res.text()).slice(0, 300);
-    console.log(`createPage status=${res.status} body=${text}`);
-    return { ok: false, status: res.status, error: res.status === 400 && /title/i.test(text) ? 'A page with this title already exists in the space.' : 'Confluence did not create the page.' };
+  try {
+    const res = await api.asUser().requestConfluence(route`/wiki/api/v2/pages`, {
+      method: 'POST',
+      headers: { Accept: 'application/json', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ spaceId, status: 'current', title: String(title).slice(0, 250), body: { representation: 'storage', value: toStorage(blocks) } }),
+    });
+    if (!res.ok) {
+      const text = (await res.text()).slice(0, 300);
+      console.log(`createPage status=${res.status} body=${text}`);
+      return { ok: false, status: res.status, error: res.status === 400 && /title/i.test(text) ? 'A page with this title already exists in the space.' : 'Confluence did not create the page.' };
+    }
+    const page = await res.json();
+    return { ok: true, pageId: String(page.id), url: pageUrl(page), title: page.title };
+  } catch (error) {
+    console.log(`createPage failed: ${error?.message ?? error}`);
+    return { ok: false, error: 'Confluence is not available on this site.' };
   }
-  const page = await res.json();
-  return { ok: true, pageId: String(page.id), url: pageUrl(page), title: page.title };
 }

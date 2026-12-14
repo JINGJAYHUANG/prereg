@@ -5,10 +5,10 @@ import Resolver from '@forge/resolver';
 import { buildPlan, sampleSize, csvHeader } from '../engine/plan.js';
 import { parseResultsCsv } from '../engine/csv.js';
 import { DEFAULTS } from '../engine/plan.js';
-import { getItem, listProjects } from '../platform/jira.js';
+import { getItem, listProjects, hasGlobalPermission } from '../platform/jira.js';
 import { getSettings, saveSettings, listSampleProjects } from '../store/kv.js';
 import {
-  resolveExperiment, experimentView, portfolio, draftExperiment, lockExperiment, submitReadout, amendExperiment,
+  resolveExperiment, canViewExperiment, experimentView, portfolio, draftExperiment, lockExperiment, submitReadout, amendExperiment,
   writeDecisionRecord, todayUtc, onClosed,
 } from '../services/prereg.js';
 import { sampleStep, sampleRemove, sampleStatus, SAMPLE_STEPS } from '../services/sample.js';
@@ -26,8 +26,11 @@ const safe = (fn) => async (req) => {
 
 resolver.define('portfolio', safe(async () => {
   const p = await portfolio();
+  const visible = new Set((await listProjects()).map((x) => x.key));
   const samples = {};
-  for (const key of await listSampleProjects()) samples[key] = await sampleStatus(key);
+  for (const key of await listSampleProjects()) {
+    if (visible.has(key)) samples[key] = await sampleStatus(key);
+  }
   return { ok: true, ...p, samples, today: todayUtc() };
 }));
 
@@ -45,6 +48,7 @@ resolver.define('experiment', safe(async ({ payload, context }) => {
     }
     return { ok: true, experiment: null, issueKey, summary, defaults: { ...DEFAULTS, ...(await getSettings()) } };
   }
+  if (!(await canViewExperiment(exp))) return { ok: false, error: 'No experiment found.' };
   return { ok: true, experiment: await experimentView(exp) };
 }));
 
@@ -67,12 +71,13 @@ resolver.define('saveDraft', safe(async ({ payload, context }) => {
 
 resolver.define('lock', safe(async ({ payload, context }) => {
   const exp = await resolveExperiment(payload?.experiment || issueOf(context));
+  if (!exp || !(await canViewExperiment(exp))) return { ok: false, error: 'No experiment found.' };
   return lockExperiment(exp);
 }));
 
 resolver.define('validateCsv', safe(async ({ payload, context }) => {
   const exp = await resolveExperiment(payload?.experiment || issueOf(context));
-  if (!exp) return { ok: false, errors: ['No experiment found.'] };
+  if (!exp || !(await canViewExperiment(exp))) return { ok: false, errors: ['No experiment found.'] };
   const plan = exp.versions?.[0]?.plan ?? exp.plan;
   const data = parseResultsCsv(payload?.csv, plan, { experiment: exp.key, version: 1 });
   if (!data.ok) return { ok: false, errors: data.errors, csvHeader: csvHeader(plan) };
@@ -81,23 +86,33 @@ resolver.define('validateCsv', safe(async ({ payload, context }) => {
 
 resolver.define('submit', safe(async ({ payload, context }) => {
   const exp = await resolveExperiment(payload?.experiment || issueOf(context));
+  if (!exp || !(await canViewExperiment(exp))) return { ok: false, error: 'No experiment found.' };
   return submitReadout(exp, { asOf: payload?.asOf, csv: payload?.csv, source: payload?.source, note: payload?.note });
 }));
 
 resolver.define('amend', safe(async ({ payload, context }) => {
   const exp = await resolveExperiment(payload?.experiment || issueOf(context));
+  if (!exp || !(await canViewExperiment(exp))) return { ok: false, error: 'No experiment found.' };
   return amendExperiment(exp, { field: payload?.field, value: payload?.value, reason: payload?.reason });
 }));
 
 resolver.define('record', safe(async ({ payload, context }) => {
   const exp = await resolveExperiment(payload?.experiment || issueOf(context));
-  if (!exp) return { ok: false, error: 'No experiment found.' };
+  if (!exp || !(await canViewExperiment(exp))) return { ok: false, error: 'No experiment found.' };
   return writeDecisionRecord(exp, String(payload?.spaceKey ?? '').trim());
 }));
 
-resolver.define('settings', safe(async () => ({ ok: true, settings: { ...DEFAULTS, ...(await getSettings()) }, sampleSteps: SAMPLE_STEPS, projects: await listProjects(), sampleProjects: await listSampleProjects() })));
+resolver.define('settings', safe(async () => {
+  const projects = await listProjects();
+  const visible = new Set(projects.map((p) => p.key));
+  const sampleProjects = (await listSampleProjects()).filter((k) => visible.has(k));
+  return { ok: true, settings: { ...DEFAULTS, ...(await getSettings()) }, sampleSteps: SAMPLE_STEPS, projects, sampleProjects };
+}));
 
 resolver.define('saveSettings', safe(async ({ payload }) => {
+  if (!(await hasGlobalPermission('ADMINISTER'))) {
+    return { ok: false, error: 'You need Jira administrator permission to change Prereg defaults.' };
+  }
   const s = payload?.settings ?? {};
   const next = {
     alpha: clampNum(s.alpha, 0.001, 0.2, DEFAULTS.alpha),

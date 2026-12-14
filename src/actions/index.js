@@ -5,7 +5,7 @@
 import { buildPlan, sampleSize } from '../engine/plan.js';
 import { fitOutput } from '../shared/limits.js';
 import {
-  resolveExperiment, planOutput, submitReadout, verdictOutput, portfolio, draftExperiment, lockExperiment, amendExperiment,
+  resolveExperiment, canViewExperiment, planOutput, submitReadout, verdictOutput, portfolio, draftExperiment, lockExperiment, amendExperiment,
   readBrief, writeDecisionRecord, todayUtc,
 } from '../services/prereg.js';
 
@@ -42,7 +42,7 @@ export const actionListExperiments = (payload) => guarded('list-experiments', pa
 export const actionGetPlan = (payload) => guarded('get-experiment-plan', payload, async () => {
   const ref = refFrom(payload);
   const exp = await resolveExperiment(ref);
-  if (!exp) return notFound(ref);
+  if (!exp || !(await canViewExperiment(exp))) return notFound(ref);
   if (exp.state === 'draft') return { ...planOutput(exp), note: 'This plan is a draft and not locked yet. Results can be submitted only after a person locks it at launch.' };
   return planOutput(exp);
 });
@@ -50,7 +50,7 @@ export const actionGetPlan = (payload) => guarded('get-experiment-plan', payload
 export const actionSubmitResults = (payload) => guarded('submit-results', payload, async () => {
   const ref = refFrom(payload);
   const exp = await resolveExperiment(ref);
-  if (!exp) return notFound(ref);
+  if (!exp || !(await canViewExperiment(exp))) return notFound(ref);
   const out = await submitReadout(exp, { asOf: payload?.asOf, csv: payload?.resultsCsv, source: payload?.source, note: payload?.note });
   if (!out.ok) return { experiment: exp.key, ...out, ok: false, error: out.error ?? out.errors?.join(' ') };
   return out;
@@ -59,7 +59,7 @@ export const actionSubmitResults = (payload) => guarded('submit-results', payloa
 export const actionGetVerdict = (payload) => guarded('get-verdict', payload, async () => {
   const ref = refFrom(payload);
   const exp = await resolveExperiment(ref);
-  if (!exp) return notFound(ref);
+  if (!exp || !(await canViewExperiment(exp))) return notFound(ref);
   return verdictOutput(exp);
 });
 
@@ -96,14 +96,14 @@ export const actionDraftPlan = (payload) => guarded('draft-plan', payload, async
 export const actionLockPlan = (payload) => guarded('lock-plan', payload, async () => {
   const ref = refFrom(payload);
   const exp = await resolveExperiment(ref);
-  if (!exp) return notFound(ref);
+  if (!exp || !(await canViewExperiment(exp))) return notFound(ref);
   return lockExperiment(exp, { launchDate: todayUtc() });
 });
 
 export const actionAmendPlan = (payload) => guarded('amend-plan', payload, async () => {
   const ref = refFrom(payload);
   const exp = await resolveExperiment(ref);
-  if (!exp) return notFound(ref);
+  if (!exp || !(await canViewExperiment(exp))) return notFound(ref);
   return amendExperiment(exp, { field: payload?.field, value: payload?.value, reason: payload?.reason });
 });
 
@@ -115,7 +115,7 @@ export const actionGetBrief = (payload) => guarded('get-brief', payload, async (
 export const actionWriteRecord = (payload) => guarded('write-decision-record', payload, async () => {
   const ref = refFrom(payload);
   const exp = await resolveExperiment(ref);
-  if (!exp) return notFound(ref);
+  if (!exp || !(await canViewExperiment(exp))) return notFound(ref);
   if (!payload?.spaceKey) return { ok: false, error: 'Give the Confluence space key for the decision record.' };
   const out = await writeDecisionRecord(exp, String(payload.spaceKey).trim());
   return { experiment: exp.key, ...out };

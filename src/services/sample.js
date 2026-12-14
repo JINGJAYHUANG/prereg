@@ -3,7 +3,7 @@
 // dates are relative to the load time, so the verdicts and numbers match the testing guide on any day.
 
 import { DEMO, ymd } from '../engine/demo.js';
-import { createItem, deleteItem } from '../platform/jira.js';
+import { createItem, deleteItem, hasProjectPermission } from '../platform/jira.js';
 import { getSample, setSample, listSampleProjects, setSampleProjects, getExperiment, deleteExperiment } from '../store/kv.js';
 import { draftExperiment, lockExperiment, submitReadout } from './prereg.js';
 
@@ -13,9 +13,13 @@ export const SAMPLE_STEPS = DEMO.length;
 export async function sampleStep({ projectKey, index }) {
   const key = String(projectKey ?? '').trim().toUpperCase();
   if (!/^[A-Z][A-Z0-9_]+$/.test(key)) return { ok: false, error: 'Choose a Jira project.' };
+  if (!Number.isInteger(index) || index < 0 || index >= SAMPLE_STEPS) return { ok: false, error: 'No such step.' };
+  if (!(await hasProjectPermission(key, 'CREATE_ISSUES'))) {
+    return { ok: false, error: `You need permission to create work items in ${key} to load sample data.` };
+  }
   let record = await getSample(key);
+  if (record?.complete) return { ok: false, error: `Sample data is already loaded in ${key}. Remove it first.` };
   if (index === 0) {
-    if (record?.complete) return { ok: false, error: `Sample data is already loaded in ${key}. Remove it first.` };
     record = { D: new Date().toISOString(), keys: {}, experiments: [], complete: false };
     await setSample(key, record);
     const projects = await listSampleProjects();
@@ -63,19 +67,35 @@ export async function sampleStatus(projectKey) {
 /** Deletes the sample work items, experiments and readouts recorded for a project. Nothing else is touched. */
 export async function sampleRemove(projectKey) {
   const key = String(projectKey ?? '').trim().toUpperCase();
+  if (!/^[A-Z][A-Z0-9_]+$/.test(key)) return { ok: false, error: 'Choose a Jira project.' };
+  if (!(await hasProjectPermission(key, 'DELETE_ISSUES'))) {
+    return { ok: false, error: `You need permission to delete work items in ${key} to remove sample data.` };
+  }
   const record = await getSample(key);
   if (!record) return { ok: false, error: `No sample data is recorded for ${key}.` };
   const deleted = [];
   const failed = [];
-  for (const issueKey of Object.values(record.keys)) {
+  const remainingKeys = {};
+  for (const [ref, issueKey] of Object.entries(record.keys ?? {})) {
     const res = await deleteItem(issueKey);
-    (res.ok ? deleted : failed).push(issueKey);
+    if (res.ok) deleted.push(issueKey);
+    else {
+      failed.push(issueKey);
+      remainingKeys[ref] = issueKey;
+    }
   }
-  for (const expKey of record.experiments) {
+  const deletedSet = new Set(deleted);
+  const remainingExperiments = [];
+  for (const expKey of record.experiments ?? []) {
     const exp = await getExperiment(expKey);
-    if (exp?.sample) await deleteExperiment(exp);
+    if (exp?.sample && deletedSet.has(exp.issueKey)) await deleteExperiment(exp);
+    else if (exp) remainingExperiments.push(expKey);
   }
-  await setSample(key, null);
-  await setSampleProjects((await listSampleProjects()).filter((p) => p !== key));
+  if (failed.length === 0) {
+    await setSample(key, null);
+    await setSampleProjects((await listSampleProjects()).filter((p) => p !== key));
+  } else {
+    await setSample(key, { ...record, keys: remainingKeys, experiments: remainingExperiments, complete: false });
+  }
   return { ok: failed.length === 0, deleted, failed, message: failed.length ? `Could not delete ${failed.join(', ')}.` : `Removed the sample data from ${key}.` };
 }

@@ -8,7 +8,7 @@ import { margin as fmtMargin, signedPct, pval, pct, int } from '../engine/format
 import {
   getExperiment, saveExperiment, experimentKeyForIssue, listExperiments, nextKey, getReadout, saveReadout, getSettings,
 } from '../store/kv.js';
-import { setProperty, addComment, getItem } from '../platform/jira.js';
+import { setProperty, addComment, getItem, hasIssuePermission } from '../platform/jira.js';
 import { createPage, fetchPage } from '../platform/confluence.js';
 
 export const todayUtc = (now = new Date()) => now.toISOString().slice(0, 10);
@@ -124,9 +124,29 @@ function decorateReasons(exp, now) {
   return reasons;
 }
 
+/** Whether the current user can view the experiment's Jira work item. */
+export async function canViewExperiment(exp) {
+  if (!exp?.issueKey) return false;
+  const got = await getItem(exp.issueKey);
+  return got.ok;
+}
+
+async function canEditIssue(issueKey, { maskKey = false } = {}) {
+  const got = await getItem(issueKey);
+  if (!got.ok) {
+    return { ok: false, error: maskKey ? 'No experiment found.' : `Could not read ${issueKey} (HTTP ${got.status}).` };
+  }
+  if (!(await hasIssuePermission(issueKey, 'EDIT_ISSUES'))) {
+    return { ok: false, error: `You need permission to edit ${issueKey}.` };
+  }
+  return { ok: true, item: got.item };
+}
+
 /** Creates or replaces the draft plan of a work item. */
 export async function draftExperiment({ issueKey, projectKey, title, hypothesis, spec, sample = false }) {
   if (!issueKey) return { ok: false, error: 'Open the experiment work item, or give its key.' };
+  const perm = await canEditIssue(issueKey);
+  if (!perm.ok) return perm;
   const settings = await getSettings();
   const built = buildPlan({ alpha: settings.alpha, power: settings.power, minDays: settings.minDays, srmAlpha: settings.srmAlpha, earlyHarmAlpha: settings.earlyHarmAlpha, ...spec });
   if (!built.ok) return { ok: false, error: built.error };
@@ -136,8 +156,8 @@ export async function draftExperiment({ issueKey, projectKey, title, hypothesis,
   exp = {
     ...(exp ?? { key: await nextKey('exp'), readouts: [], createdAt: new Date().toISOString() }),
     issueKey,
-    projectKey: projectKey ?? issueKey.split('-')[0],
-    title: clip(title, 200) || exp?.title || issueKey,
+    projectKey: projectKey ?? perm.item.projectKey ?? issueKey.split('-')[0],
+    title: clip(title, 200) || exp?.title || perm.item.summary || issueKey,
     hypothesis: clip(hypothesis, 1000) || exp?.hypothesis || '',
     state: 'draft',
     verdict: 'draft',
@@ -153,7 +173,9 @@ export async function draftExperiment({ issueKey, projectKey, title, hypothesis,
 
 /** R1: locks plan v1 at launch. */
 export async function lockExperiment(exp, { launchDate, comment = true } = {}) {
-  if (!exp) return { ok: false, error: 'No Prereg experiment found. Draft a plan first.' };
+  if (!exp) return { ok: false, error: 'No experiment found.' };
+  const perm = await canEditIssue(exp.issueKey, { maskKey: true });
+  if (!perm.ok) return perm;
   if (exp.state !== 'draft') return { ok: false, error: `${exp.key} was already locked on ${exp.launchDate}.` };
   const day = launchDate ?? todayUtc();
   const hash = fingerprint(exp.plan);
@@ -174,7 +196,10 @@ export async function lockExperiment(exp, { launchDate, comment = true } = {}) {
 
 /** R2: an amendment after launch is recorded as a new version and never changes the official verdict. */
 export async function amendExperiment(exp, { field, value, reason }) {
-  if (!exp || exp.state === 'draft') return { ok: false, error: 'Only a locked plan can be amended. Edit the draft instead.' };
+  if (!exp) return { ok: false, error: 'No experiment found.' };
+  const perm = await canEditIssue(exp.issueKey, { maskKey: true });
+  if (!perm.ok) return perm;
+  if (exp.state === 'draft') return { ok: false, error: 'Only a locked plan can be amended. Edit the draft instead.' };
   if (!clip(reason, 300)) return { ok: false, error: 'An amendment needs a reason.' };
   const allowed = ['armsSpec', 'primarySpec', 'guardrailsSpec', 'secondarySpec', 'alpha', 'power', 'minDays'];
   const f = String(field ?? '').trim();
@@ -199,6 +224,7 @@ export async function amendExperiment(exp, { field, value, reason }) {
 async function exploratoryFor(exp) {
   if (!exp.versions || exp.versions.length < 2 || !exp.latestReadout) return null;
   const ro = await getReadout(exp.latestReadout);
+  if (!ro) return null;
   const plan = latestPlan(exp);
   const version = exp.versions.length;
   const data = parseResultsCsv(ro.csv, plan, { experiment: exp.key, version });
@@ -209,7 +235,9 @@ async function exploratoryFor(exp) {
 
 /** R3–R12: validates a results CSV, stores an immutable readout and updates the verdict. */
 export async function submitReadout(exp, { asOf, csv, source, note, sample = false, now = new Date() }) {
-  if (!exp) return { ok: false, error: 'No Prereg experiment found for that key.' };
+  if (!exp) return { ok: false, error: 'No experiment found.' };
+  const perm = await canEditIssue(exp.issueKey, { maskKey: true });
+  if (!perm.ok) return perm;
   if (exp.state === 'draft') return { ok: false, error: `${exp.key} is a draft. Lock the plan at launch before submitting results.` };
   const day = String(asOf ?? '').trim() || todayUtc(now);
   if (!ISO_DAY.test(day) || Number.isNaN(Date.parse(`${day}T00:00:00Z`))) return { ok: false, error: 'asOf must be a date like 2026-11-17.' };
@@ -276,11 +304,13 @@ export function verdictOutput(exp, { now = new Date() } = {}) {
   };
 }
 
-/** Rows for the portfolio and list-experiments. */
+/** Rows for the portfolio and list-experiments, filtered to work items the current user can view. */
 export async function portfolio({ state, verdict, projectKey } = {}, { now = new Date() } = {}) {
   const all = await listExperiments();
-  const rows = all
-    .filter((e) => (!state || e.state === state) && (!verdict || e.verdict === verdict) && (!projectKey || e.projectKey === projectKey))
+  const matching = all.filter((e) => (!state || e.state === state) && (!verdict || e.verdict === verdict) && (!projectKey || e.projectKey === projectKey));
+  const checks = await Promise.allSettled(matching.map((e) => canViewExperiment(e)));
+  const visible = matching.filter((_, i) => checks[i].status === 'fulfilled' && checks[i].value);
+  const rows = visible
     .map((e) => {
       const r = e.lastResult;
       let lift = null;
@@ -326,7 +356,8 @@ export async function readBrief(page) {
 
 /** P1: writes the decision record page as the user. Numbers come from the stored results. */
 export async function writeDecisionRecord(exp, spaceKey) {
-  if (!exp?.lastResult) return { ok: false, error: 'There is no readout yet, so there is nothing to record.' };
+  if (!exp || !(await canViewExperiment(exp))) return { ok: false, error: 'No experiment found.' };
+  if (!exp.lastResult) return { ok: false, error: 'There is no readout yet, so there is nothing to record.' };
   const plan = officialPlan(exp);
   const r = exp.lastResult;
   const blocks = [
@@ -345,6 +376,8 @@ export async function writeDecisionRecord(exp, spaceKey) {
   blocks.push({ p: `Readouts: ${(exp.readouts ?? []).join(', ')}. Looks before readiness: ${exp.looks ?? 0}. Amendments after launch: ${Math.max(0, (exp.versions?.length ?? 1) - 1)} (never used for the verdict).` });
   const page = await createPage({ spaceKey, title: `Decision record: ${exp.key} ${exp.title}`, blocks });
   if (!page.ok) return page;
-  await saveExperiment({ ...exp, recordUrl: page.url, recordPageId: page.pageId });
+  if (await hasIssuePermission(exp.issueKey, 'EDIT_ISSUES')) {
+    await saveExperiment({ ...exp, recordUrl: page.url, recordPageId: page.pageId });
+  }
   return { ok: true, url: page.url, title: page.title };
 }

@@ -64,7 +64,10 @@ function Settings({ onChanged }) {
   if (!data || !v) return <Spinner label="Loading settings" />;
   const projects = (data.projects ?? []).map((p) => ({ label: `${p.name} (${p.key})`, value: p.key }));
   const srmOptions = [{ label: '0.001 (default)', value: 0.001 }, { label: '0.0005 (Microsoft ExP)', value: 0.0005 }];
-  const save = async () => setStatus({ ok: true, ...(await invoke('saveSettings', { settings: v })), message: 'Saved.' });
+  const save = async () => {
+    const res = await invoke('saveSettings', { settings: v });
+    setStatus(res.ok ? { ok: true, message: 'Saved.' } : { ok: false, message: res.error ?? 'Could not save settings.' });
+  };
   const load = async () => {
     setBusy(true);
     setStatus({ ok: true, message: 'Loading sample data (6 steps)…' });
