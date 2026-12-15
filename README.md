@@ -45,7 +45,7 @@ Growth, marketing and pricing teams already plan experiments in Atlassian: Confl
 | `src/frontend/` | UI Kit global page, issue panel and result tables |
 | `skills/` | The Rovo skill and an open `SKILL.md` for third-party agents |
 | `research/` | The Python standard-library oracle, written before any app code |
-| `test/` | 13 test groups |
+| `test/` | 17 tests |
 
 **Locked means locked.** The plan's canonical JSON is hashed with SHA-256 at launch and the verdict always uses version 1. Because a language model relays the CSV, every submitted CSV is hashed and the hash shown; in our test, the readout created through the Rovo agent had exactly the SHA-256 of the CSV we pasted.
 
@@ -59,9 +59,11 @@ Prereg makes no external calls. It stores experiments, plan versions and readout
 npm test
 ```
 
-13 test groups with Node's built-in runner (Node.js 22 or later; no install needed). The golden tests compare every number with the independent Python oracle in `research/` at a relative error of 1e-6, plus edge cases for the CSV contract, readiness boundaries, Holm, guardrail boundaries and sample size. A dedicated test checks that a Not ready or Invalid readout's tool output contains no effect statistics.
+17 tests with Node's built-in runner (Node.js 22 or later; no install needed). The 13 engine tests compare every number with the independent Python oracle in `research/` at a relative error of 1e-6, plus edge cases for the CSV contract, readiness boundaries, Holm, guardrail boundaries, sample size, and verifying that a Not ready or Invalid readout's tool output contains no effect statistics. Four additional IDOR and permission security regression tests verify caller visibility filtering across portfolio/MCP tools/resolvers, `EDIT_ISSUES` enforcement and anti-`asApp` property-tampering guards, global `ADMINISTER` / project-admin checks with KVS preservation on delete failure, and Jira-only Confluence fallback handling.
 
 ## Deploy your own copy
+
+> **For judges:** A pre-deployed copy is available via the shareable install link on the [Devpost project page](https://devpost.com/software/prereg). Prereg runs natively on Forge (**Runs on Atlassian**, 0 external egress).
 
 You need Node.js 22 or later, the [Forge CLI](https://developer.atlassian.com/platform/forge/getting-started/) and a Jira site where you are an admin (a free developer site works).
 
